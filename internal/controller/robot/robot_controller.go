@@ -30,6 +30,7 @@ const (
 	errNotRobot    = "managed resource is not a Robot custom resource"
 	errRobotDelete = "cannot delete Harbor robot"
 	errNewClient   = "cannot create new Harbor client"
+	errGetRobot    = "cannot get Harbor robot for observation"
 )
 
 func Setup(mgr ctrl.Manager, o xpcontroller.Options) error {
@@ -174,11 +175,30 @@ func (c *external) Observe(ctx context.Context, mg resource.Managed) (managed.Ex
 			ut := metav1.NewTime(robot.UpdateTime)
 			cr.Status.AtProvider.UpdateTime = &ut
 
+			// Harbor's list endpoint does not always include permissions.
+			// Fetch the robot by ID when needed so a permissions-only spec
+			// change cannot be mistaken for an up-to-date resource.
+			observedPermissions := robot.Permissions
+			desiredPermissions := convertPermissions(cr.Spec.ForProvider.Permissions)
+			if len(desiredPermissions) > 0 && len(observedPermissions) == 0 && robot.ID != "" {
+				detailed, getErr := c.service.GetRobot(ctx, robot.ID)
+				if getErr != nil {
+					return managed.ExternalObservation{}, errors.Wrap(getErr, errGetRobot)
+				}
+				if detailed != nil {
+					observedPermissions = detailed.Permissions
+				}
+			}
+
 			upToDate := true
 			if cr.Spec.ForProvider.Description != nil && robot.Description != nil && *cr.Spec.ForProvider.Description != *robot.Description {
 				upToDate = false
 			}
 			if cr.Spec.ForProvider.ProjectID != nil && robot.ProjectID != nil && *cr.Spec.ForProvider.ProjectID != *robot.ProjectID {
+				upToDate = false
+			}
+			projectScoped := cr.Spec.ForProvider.ProjectID != nil && *cr.Spec.ForProvider.ProjectID != ""
+			if !permissionsMatch(desiredPermissions, observedPermissions, projectScoped) {
 				upToDate = false
 			}
 
@@ -300,4 +320,54 @@ func convertPermissions(perms []v1beta1.RobotPermission) []harborclients.RobotPe
 		}
 	}
 	return result
+}
+
+// permissionAccessSets groups permissions by namespace and action. Ordering
+// is irrelevant: Harbor may split or reorder the grants it returns. For
+// project-scoped robots the CR's namespace is an RBAC resource while Harbor
+// reports the owning project in that field, so only the action set can be
+// compared.
+func permissionAccessSets(perms []harborclients.RobotPermission, projectScoped bool) map[string]map[string]struct{} {
+	sets := map[string]map[string]struct{}{}
+	for _, p := range perms {
+		key := p.Namespace
+		if projectScoped {
+			key = "\x00project"
+		}
+		if _, ok := sets[key]; !ok {
+			sets[key] = map[string]struct{}{}
+		}
+		for _, action := range p.Access {
+			if action != "" {
+				sets[key][action] = struct{}{}
+			}
+		}
+	}
+	return sets
+}
+
+// permissionsMatch reports whether the desired and observed permission sets
+// are equivalent. Empty CR permissions and an empty observed set match.
+func permissionsMatch(desired, observed []harborclients.RobotPermission, projectScoped bool) bool {
+	want := permissionAccessSets(desired, projectScoped)
+	got := permissionAccessSets(observed, projectScoped)
+	// A permission with no namespace or no actions carries no effect; ignore
+	// it so both sides reduce to the effective grants.
+	delete(want, "")
+	delete(got, "")
+	if len(want) != len(got) {
+		return false
+	}
+	for namespace, wantActions := range want {
+		gotActions, ok := got[namespace]
+		if !ok || len(wantActions) != len(gotActions) {
+			return false
+		}
+		for action := range wantActions {
+			if _, ok := gotActions[action]; !ok {
+				return false
+			}
+		}
+	}
+	return true
 }

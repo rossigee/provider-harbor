@@ -2110,6 +2110,80 @@ type RobotPermission struct {
 	Access    []string
 }
 
+// robotPermissionsFromSDK normalises Harbor's permission payload to the
+// namespace/action shape exposed in RobotSpec, so observed and desired
+// permissions can be compared without depending on Harbor's access metadata
+// (effect/resource) or on ordering.
+func robotPermissionsFromSDK(perms []*sdkmodels.RobotPermission) []RobotPermission {
+	var out []RobotPermission
+	for _, p := range perms {
+		if p == nil {
+			continue
+		}
+		rp := RobotPermission{Namespace: p.Namespace}
+		for _, a := range p.Access {
+			// The CR cannot express deny rules; ignore them so they do not
+			// cause a permanent diff against an otherwise matching grant.
+			if a != nil && !strings.EqualFold(a.Effect, "deny") {
+				rp.Access = append(rp.Access, a.Action)
+			}
+		}
+		out = append(out, rp)
+	}
+	return out
+}
+
+// buildSystemRobotPermissions builds the Harbor payload for a system-level
+// robot. The CR's namespace is the RBAC namespace (typically a project name).
+func buildSystemRobotPermissions(spec *RobotSpec) []*sdkmodels.RobotPermission {
+	var permissions []*sdkmodels.RobotPermission
+	for _, p := range spec.Permissions {
+		var accessList []*sdkmodels.Access
+		for _, a := range p.Access {
+			accessList = append(accessList, &sdkmodels.Access{
+				Action:   a,
+				Resource: "repository",
+			})
+		}
+		permissions = append(permissions, &sdkmodels.RobotPermission{
+			Namespace: p.Namespace,
+			Kind:      "project",
+			Access:    accessList,
+		})
+	}
+	return permissions
+}
+
+// buildProjectRobotPermissions builds the Harbor payload for a project-level
+// robot. It mirrors createProjectRobot so create and update agree.
+func buildProjectRobotPermissions(spec *RobotSpec, namespace string) ([]*sdkmodels.RobotPermission, error) {
+	var permissions []*sdkmodels.RobotPermission
+	for _, p := range spec.Permissions {
+		if len(p.Access) == 0 {
+			return nil, errors.New("robot permission access list cannot be empty")
+		}
+		// CR field is the RBAC resource (e.g. "repository"), not the project.
+		resource := p.Namespace
+		if resource == "" || resource == namespace {
+			resource = "repository"
+		}
+		var accessList []*sdkmodels.Access
+		for _, a := range p.Access {
+			accessList = append(accessList, &sdkmodels.Access{
+				Action:   a,
+				Effect:   "allow",
+				Resource: resource,
+			})
+		}
+		permissions = append(permissions, &sdkmodels.RobotPermission{
+			Namespace: namespace,
+			Kind:      "project",
+			Access:    accessList,
+		})
+	}
+	return permissions, nil
+}
+
 // RobotStatus represents the status of a Harbor robot account
 type RobotStatus struct {
 	ID           string
@@ -2120,6 +2194,9 @@ type RobotStatus struct {
 	ExpiresAt    *time.Time
 	CreationTime time.Time
 	UpdateTime   time.Time
+	// Permissions is the observed permission set, normalised to the same
+	// shape as RobotSpec.Permissions so controllers can compare it.
+	Permissions []RobotPermission
 }
 
 // CreateRobot creates a new robot account
@@ -2146,22 +2223,7 @@ func (c *HarborClient) CreateRobot(ctx context.Context, spec *RobotSpec) (*Robot
 	c.logger.Info("CreateRobot: calling Harbor API", "name", spec.Name)
 
 	// Build permissions for the robot
-	var permissions []*sdkmodels.RobotPermission
-
-	for _, p := range spec.Permissions {
-		var accessList []*sdkmodels.Access
-		for _, a := range p.Access {
-			accessList = append(accessList, &sdkmodels.Access{
-				Action:   a,
-				Resource: "repository",
-			})
-		}
-		permissions = append(permissions, &sdkmodels.RobotPermission{
-			Namespace: p.Namespace,
-			Kind:      "project",
-			Access:    accessList,
-		})
-	}
+	permissions := buildSystemRobotPermissions(spec)
 
 	c.logger.Debug("creating system robot",
 		"name", spec.Name,
@@ -2202,6 +2264,7 @@ func (c *HarborClient) CreateRobot(ctx context.Context, spec *RobotSpec) (*Robot
 		Name:         createdRobot.Name,
 		Secret:       createdRobot.Secret,
 		CreationTime: time.Time(createdRobot.CreationTime),
+		Permissions:  robotPermissionsFromSDK(permissions),
 	}, nil
 }
 
@@ -2248,29 +2311,9 @@ func (c *HarborClient) createProjectRobot(ctx context.Context, spec *RobotSpec, 
 		return nil, errors.New("at least one robot permission is required")
 	}
 
-	var permissions []*sdkmodels.RobotPermission
-	for _, p := range spec.Permissions {
-		if len(p.Access) == 0 {
-			return nil, errors.New("robot permission access list cannot be empty")
-		}
-		// CR field is the RBAC resource (e.g. "repository"), not the project.
-		resource := p.Namespace
-		if resource == "" || resource == namespace {
-			resource = "repository"
-		}
-		var accessList []*sdkmodels.Access
-		for _, a := range p.Access {
-			accessList = append(accessList, &sdkmodels.Access{
-				Action:   a,
-				Effect:   "allow",
-				Resource: resource,
-			})
-		}
-		permissions = append(permissions, &sdkmodels.RobotPermission{
-			Namespace: namespace,
-			Kind:      "project",
-			Access:    accessList,
-		})
+	permissions, err := buildProjectRobotPermissions(spec, namespace)
+	if err != nil {
+		return nil, err
 	}
 
 	// -1 means never expires; otherwise ExpiresIn is days.
@@ -2322,6 +2365,7 @@ func (c *HarborClient) createProjectRobot(ctx context.Context, spec *RobotSpec, 
 		Secret:       created.Secret,
 		ProjectID:    &namespace,
 		CreationTime: time.Time(created.CreationTime),
+		Permissions:  robotPermissionsFromSDK(permissions),
 	}, nil
 }
 
@@ -2375,6 +2419,7 @@ func (c *HarborClient) ListRobots(ctx context.Context, projectID *string) ([]*Ro
 				Description:  &r.Description,
 				CreationTime: time.Time(r.CreationTime),
 				UpdateTime:   time.Time(r.UpdateTime),
+				Permissions:  robotPermissionsFromSDK(r.Permissions),
 			})
 		}
 		if int64(len(resp.Payload)) < pageSize {
@@ -2427,6 +2472,7 @@ func (c *HarborClient) listProjectRobots(ctx context.Context, projectID string) 
 				ProjectID:    &projectRef,
 				CreationTime: time.Time(r.CreationTime),
 				UpdateTime:   time.Time(r.UpdateTime),
+				Permissions:  robotPermissionsFromSDK(r.Permissions),
 			})
 		}
 		if int64(len(resp.Payload)) < pageSize {
@@ -2467,6 +2513,11 @@ func (c *HarborClient) GetRobot(ctx context.Context, robotID string) (*RobotStat
 		Description:  &r.Description,
 		CreationTime: time.Time(r.CreationTime),
 		UpdateTime:   time.Time(r.UpdateTime),
+		Permissions:  robotPermissionsFromSDK(r.Permissions),
+	}
+	if r.ExpiresAt > 0 {
+		expiresAt := time.Unix(r.ExpiresAt, 0).UTC()
+		status.ExpiresAt = &expiresAt
 	}
 	if r.Level == "project" && len(r.Permissions) > 0 && r.Permissions[0].Namespace != "" {
 		ns := r.Permissions[0].Namespace
@@ -2496,8 +2547,10 @@ func (c *HarborClient) UpdateRobot(ctx context.Context, robotID string, spec *Ro
 		return nil, errors.New("invalid robot ID")
 	}
 
-	// Fetch the existing robot so project/system level and permissions are
-	// preserved (Harbor removed robotv1; system PUT /robots/{id} is the path).
+	// Fetch the existing robot so Harbor-managed fields (level, creator,
+	// secret, ...) are preserved; Harbor removed robotv1, so the only update
+	// path is system PUT /robots/{id}. Permissions are deliberately replaced
+	// with the desired set below rather than echoed back unchanged.
 	getParams := sdkrobot.NewGetRobotByIDParams()
 	getParams.RobotID = id
 	getResp, err := v2Client.Robot.GetRobotByID(ctx, getParams)
@@ -2507,6 +2560,25 @@ func (c *HarborClient) UpdateRobot(ctx context.Context, robotID string, spec *Ro
 	robot := getResp.Payload
 	robot.Description = getStringValue(spec.Description)
 
+	if robot.Level == "project" || (spec.ProjectID != nil && *spec.ProjectID != "") {
+		namespace := ""
+		if spec.ProjectID != nil && *spec.ProjectID != "" {
+			namespace, err = c.resolveProjectName(ctx, *spec.ProjectID)
+			if err != nil {
+				return nil, errors.Wrap(err, "failed to resolve project name for robot update")
+			}
+		} else if len(robot.Permissions) > 0 && robot.Permissions[0] != nil {
+			namespace = robot.Permissions[0].Namespace
+		}
+		permissions, err := buildProjectRobotPermissions(spec, namespace)
+		if err != nil {
+			return nil, err
+		}
+		robot.Permissions = permissions
+	} else {
+		robot.Permissions = buildSystemRobotPermissions(spec)
+	}
+
 	upParams := sdkrobot.NewUpdateRobotParams()
 	upParams.RobotID = id
 	upParams.Robot = robot
@@ -2514,14 +2586,20 @@ func (c *HarborClient) UpdateRobot(ctx context.Context, robotID string, spec *Ro
 		return nil, errors.Wrap(err, "failed to update robot account")
 	}
 
-	return &RobotStatus{
+	status := &RobotStatus{
 		ID:           robotID,
 		Name:         robot.Name,
 		Description:  spec.Description,
 		ProjectID:    spec.ProjectID,
 		CreationTime: time.Time(robot.CreationTime),
 		UpdateTime:   time.Now(),
-	}, nil
+		Permissions:  robotPermissionsFromSDK(robot.Permissions),
+	}
+	if robot.ExpiresAt > 0 {
+		expiresAt := time.Unix(robot.ExpiresAt, 0).UTC()
+		status.ExpiresAt = &expiresAt
+	}
+	return status, nil
 }
 
 // DeleteRobot deletes a robot account

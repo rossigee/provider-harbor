@@ -474,6 +474,9 @@ func TestObserveRobotExists(t *testing.T) {
 						Secret:       "secret-token",
 						CreationTime: time.Now(),
 						UpdateTime:   time.Now(),
+						Permissions: []harborclients.RobotPermission{
+							{Namespace: "project", Access: []string{"pull"}},
+						},
 					},
 				}, nil
 			},
@@ -489,6 +492,150 @@ func TestObserveRobotExists(t *testing.T) {
 	}
 	if !obs.ResourceUpToDate {
 		t.Error("ResourceUpToDate should be true")
+	}
+}
+
+func TestObserveRobotPermissionDrift(t *testing.T) {
+	ctx := context.Background()
+	robot := &v1beta1.Robot{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-robot"},
+		Spec: v1beta1.RobotSpec{
+			ForProvider: v1beta1.RobotParameters{
+				Name: "my-robot",
+				Permissions: []v1beta1.RobotPermission{
+					{Namespace: "project", Access: []string{"pull"}},
+					{Namespace: "wardle", Access: []string{"pull"}},
+				},
+			},
+		},
+	}
+
+	ext := &external{
+		service: &mockRobotClient{
+			listRobotsFunc: func(ctx context.Context, pid *string) ([]*harborclients.RobotStatus, error) {
+				return []*harborclients.RobotStatus{{
+					ID:        "robot-123",
+					Name:      "my-robot",
+					ProjectID: pid,
+					Permissions: []harborclients.RobotPermission{
+						{Namespace: "project", Access: []string{"pull"}},
+					},
+				}}, nil
+			},
+		},
+	}
+
+	obs, err := ext.Observe(ctx, robot)
+	if err != nil {
+		t.Fatalf("Observe should not fail, got %v", err)
+	}
+	if !obs.ResourceExists {
+		t.Error("ResourceExists should be true")
+	}
+	if obs.ResourceUpToDate {
+		t.Error("ResourceUpToDate should be false when permissions drift")
+	}
+}
+
+func TestObserveRobotPermissionsFromGetRobot(t *testing.T) {
+	ctx := context.Background()
+	robot := &v1beta1.Robot{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-robot"},
+		Spec: v1beta1.RobotSpec{
+			ForProvider: v1beta1.RobotParameters{
+				Name:        "my-robot",
+				Permissions: []v1beta1.RobotPermission{{Namespace: "wardle", Access: []string{"pull"}}},
+			},
+		},
+	}
+
+	getCalls := 0
+	ext := &external{
+		service: &mockRobotClient{
+			listRobotsFunc: func(ctx context.Context, pid *string) ([]*harborclients.RobotStatus, error) {
+				return []*harborclients.RobotStatus{{
+					ID:        "robot-123",
+					Name:      "my-robot",
+					ProjectID: pid,
+				}}, nil
+			},
+			getRobotFunc: func(ctx context.Context, robotID string) (*harborclients.RobotStatus, error) {
+				getCalls++
+				if robotID != "robot-123" {
+					t.Errorf("GetRobot called with %q, want robot-123", robotID)
+				}
+				return &harborclients.RobotStatus{
+					ID:          robotID,
+					Permissions: []harborclients.RobotPermission{{Namespace: "wardle", Access: []string{"pull"}}},
+				}, nil
+			},
+		},
+	}
+
+	obs, err := ext.Observe(ctx, robot)
+	if err != nil {
+		t.Fatalf("Observe should not fail, got %v", err)
+	}
+	if getCalls != 1 {
+		t.Errorf("GetRobot called %d times, want 1", getCalls)
+	}
+	if !obs.ResourceUpToDate {
+		t.Error("ResourceUpToDate should be true when GetRobot confirms permissions")
+	}
+}
+
+func TestPermissionsMatch(t *testing.T) {
+	tests := []struct {
+		name          string
+		desired       []harborclients.RobotPermission
+		observed      []harborclients.RobotPermission
+		projectScoped bool
+		want          bool
+	}{
+		{
+			name: "empty sets match",
+			want: true,
+		},
+		{
+			name:     "order and action order do not matter",
+			desired:  []harborclients.RobotPermission{{Namespace: "wardle", Access: []string{"pull", "push"}}, {Namespace: "bankrut", Access: []string{"pull"}}},
+			observed: []harborclients.RobotPermission{{Namespace: "bankrut", Access: []string{"pull"}}, {Namespace: "wardle", Access: []string{"push", "pull"}}},
+			want:     true,
+		},
+		{
+			name:     "extra observed namespace is drift",
+			desired:  []harborclients.RobotPermission{{Namespace: "bankrut", Access: []string{"pull"}}},
+			observed: []harborclients.RobotPermission{{Namespace: "bankrut", Access: []string{"pull"}}, {Namespace: "wardle", Access: []string{"pull"}}},
+			want:     false,
+		},
+		{
+			name:     "missing access is drift",
+			desired:  []harborclients.RobotPermission{{Namespace: "bankrut", Access: []string{"pull", "push"}}},
+			observed: []harborclients.RobotPermission{{Namespace: "bankrut", Access: []string{"pull"}}},
+			want:     false,
+		},
+		{
+			name:          "project robots compare actions only",
+			desired:       []harborclients.RobotPermission{{Namespace: "repository", Access: []string{"pull"}}},
+			observed:      []harborclients.RobotPermission{{Namespace: "library", Access: []string{"pull"}}},
+			projectScoped: true,
+			want:          true,
+		},
+		{
+			name:          "project robots detect missing action",
+			desired:       []harborclients.RobotPermission{{Namespace: "repository", Access: []string{"pull", "push"}}},
+			observed:      []harborclients.RobotPermission{{Namespace: "library", Access: []string{"pull"}}},
+			projectScoped: true,
+			want:          false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := permissionsMatch(tt.desired, tt.observed, tt.projectScoped); got != tt.want {
+				t.Errorf("permissionsMatch() = %v, want %v", got, tt.want)
+			}
+		})
 	}
 }
 
@@ -1286,6 +1433,7 @@ func TestRobotExpirationValidation(t *testing.T) {
 type mockRobotClient struct {
 	harborclients.HarborClienter
 	listRobotsFunc  func(ctx context.Context, projectID *string) ([]*harborclients.RobotStatus, error)
+	getRobotFunc    func(ctx context.Context, robotID string) (*harborclients.RobotStatus, error)
 	createRobotFunc func(ctx context.Context, spec *harborclients.RobotSpec) (*harborclients.RobotStatus, error)
 	updateRobotFunc func(ctx context.Context, robotID string, spec *harborclients.RobotSpec) (*harborclients.RobotStatus, error)
 	deleteRobotFunc func(ctx context.Context, robotID string) error
@@ -1297,6 +1445,13 @@ func (m *mockRobotClient) ListRobots(ctx context.Context, projectID *string) ([]
 		return m.listRobotsFunc(ctx, projectID)
 	}
 	return nil, nil
+}
+
+func (m *mockRobotClient) GetRobot(ctx context.Context, robotID string) (*harborclients.RobotStatus, error) {
+	if m.getRobotFunc != nil {
+		return m.getRobotFunc(ctx, robotID)
+	}
+	return &harborclients.RobotStatus{}, nil
 }
 
 func (m *mockRobotClient) CreateRobot(ctx context.Context, spec *harborclients.RobotSpec) (*harborclients.RobotStatus, error) {
