@@ -504,7 +504,7 @@ func TestObserveRobotPermissionDrift(t *testing.T) {
 				Name: "my-robot",
 				Permissions: []v1beta1.RobotPermission{
 					{Namespace: "project", Access: []string{"pull"}},
-					{Namespace: "wardle", Access: []string{"pull"}},
+					{Namespace: "project-new", Access: []string{"pull"}},
 				},
 			},
 		},
@@ -544,7 +544,7 @@ func TestObserveRobotPermissionsFromGetRobot(t *testing.T) {
 		Spec: v1beta1.RobotSpec{
 			ForProvider: v1beta1.RobotParameters{
 				Name:        "my-robot",
-				Permissions: []v1beta1.RobotPermission{{Namespace: "wardle", Access: []string{"pull"}}},
+				Permissions: []v1beta1.RobotPermission{{Namespace: "project-new", Access: []string{"pull"}}},
 			},
 		},
 	}
@@ -566,7 +566,7 @@ func TestObserveRobotPermissionsFromGetRobot(t *testing.T) {
 				}
 				return &harborclients.RobotStatus{
 					ID:          robotID,
-					Permissions: []harborclients.RobotPermission{{Namespace: "wardle", Access: []string{"pull"}}},
+					Permissions: []harborclients.RobotPermission{{Namespace: "project-new", Access: []string{"pull"}}},
 				}, nil
 			},
 		},
@@ -598,20 +598,20 @@ func TestPermissionsMatch(t *testing.T) {
 		},
 		{
 			name:     "order and action order do not matter",
-			desired:  []harborclients.RobotPermission{{Namespace: "wardle", Access: []string{"pull", "push"}}, {Namespace: "bankrut", Access: []string{"pull"}}},
-			observed: []harborclients.RobotPermission{{Namespace: "bankrut", Access: []string{"pull"}}, {Namespace: "wardle", Access: []string{"push", "pull"}}},
+			desired:  []harborclients.RobotPermission{{Namespace: "project-new", Access: []string{"pull", "push"}}, {Namespace: "project-old", Access: []string{"pull"}}},
+			observed: []harborclients.RobotPermission{{Namespace: "project-old", Access: []string{"pull"}}, {Namespace: "project-new", Access: []string{"push", "pull"}}},
 			want:     true,
 		},
 		{
 			name:     "extra observed namespace is drift",
-			desired:  []harborclients.RobotPermission{{Namespace: "bankrut", Access: []string{"pull"}}},
-			observed: []harborclients.RobotPermission{{Namespace: "bankrut", Access: []string{"pull"}}, {Namespace: "wardle", Access: []string{"pull"}}},
+			desired:  []harborclients.RobotPermission{{Namespace: "project-old", Access: []string{"pull"}}},
+			observed: []harborclients.RobotPermission{{Namespace: "project-old", Access: []string{"pull"}}, {Namespace: "project-new", Access: []string{"pull"}}},
 			want:     false,
 		},
 		{
 			name:     "missing access is drift",
-			desired:  []harborclients.RobotPermission{{Namespace: "bankrut", Access: []string{"pull", "push"}}},
-			observed: []harborclients.RobotPermission{{Namespace: "bankrut", Access: []string{"pull"}}},
+			desired:  []harborclients.RobotPermission{{Namespace: "project-old", Access: []string{"pull", "push"}}},
+			observed: []harborclients.RobotPermission{{Namespace: "project-old", Access: []string{"pull"}}},
 			want:     false,
 		},
 		{

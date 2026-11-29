@@ -22,10 +22,10 @@ func TestUpdateRobotAppliesPermissions(t *testing.T) {
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte(`{
 				"id":42,
-				"name":"robot$itx-master-pull",
+				"name":"robot$test-pull",
 				"level":"system",
 				"description":"old description",
-				"permissions":[{"kind":"project","namespace":"bankrut","access":[{"action":"pull","resource":"repository"}]}]
+				"permissions":[{"kind":"project","namespace":"project-old","access":[{"action":"pull","resource":"repository"}]}]
 			}`))
 		case r.Method == http.MethodPut && r.URL.Path == "/api/v2.0/robots/42":
 			var err error
@@ -34,7 +34,7 @@ func TestUpdateRobotAppliesPermissions(t *testing.T) {
 				t.Errorf("reading PUT body: %v", err)
 			}
 			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write([]byte(`{"id":42,"name":"robot$itx-master-pull","level":"system"}`))
+			_, _ = w.Write([]byte(`{"id":42,"name":"robot$test-pull","level":"system"}`))
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
@@ -53,9 +53,9 @@ func TestUpdateRobotAppliesPermissions(t *testing.T) {
 
 	desc := "new description"
 	status, err := c.UpdateRobot(context.Background(), "42", &RobotSpec{
-		Name:        "itx-master-pull",
+		Name:        "test-pull",
 		Description: &desc,
-		Permissions: []RobotPermission{{Namespace: "wardle", Access: []string{"pull"}}},
+		Permissions: []RobotPermission{{Namespace: "project-new", Access: []string{"pull"}}},
 	})
 	if err != nil {
 		t.Fatalf("UpdateRobot returned error: %v", err)
@@ -75,14 +75,14 @@ func TestUpdateRobotAppliesPermissions(t *testing.T) {
 	if len(payload.Permissions) != 1 {
 		t.Fatalf("PUT permissions = %+v, want exactly one grant", payload.Permissions)
 	}
-	if got := payload.Permissions[0].Namespace; got != "wardle" {
-		t.Errorf("PUT permission namespace = %q, want wardle", got)
+	if got := payload.Permissions[0].Namespace; got != "project-new" {
+		t.Errorf("PUT permission namespace = %q, want project-new", got)
 	}
 	if len(payload.Permissions[0].Access) != 1 || payload.Permissions[0].Access[0].Action != "pull" {
 		t.Errorf("PUT permission access = %+v, want pull", payload.Permissions[0].Access)
 	}
 
-	if len(status.Permissions) != 1 || status.Permissions[0].Namespace != "wardle" {
-		t.Errorf("status permissions = %+v, want wardle", status.Permissions)
+	if len(status.Permissions) != 1 || status.Permissions[0].Namespace != "project-new" {
+		t.Errorf("status permissions = %+v, want project-new", status.Permissions)
 	}
 }
