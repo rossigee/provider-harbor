@@ -1,5 +1,21 @@
 # Changelog
 
+## v0.20.9 (2026-12-16)
+
+### Fixed
+- Robot permissions are reconciled on existing Harbor robots: a robot that already
+  exists with the desired name has its project permissions updated to the desired
+  set, instead of being left as it was.
+
+### Changed
+- Built with Go 1.27.5 and golang.org/x/net v0.64.0, which clears the
+  govulncheck findings GO-2026-7037, GO-2026-7038, GO-2026-7039, GO-2026-7049,
+  GO-2026-7051 and GO-2026-7052.
+- Built against the Crossplane 2.5.0 runtime baseline.
+- Go dependencies updated.
+- The release workflow refuses a tag whose VERSION file does not match the tag,
+  and a tag that does not point at the current master.
+
 ## v0.20.4 (2026-11-12)
 
 ### Changed
