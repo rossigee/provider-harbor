@@ -21,6 +21,17 @@ updates:
     commit-message:
       prefix: "deps"
       include: "scope"
+    ignore:
+      # No controller-runtime release supports Kubernetes 0.38 (v0.25.3 does not
+      # compile against it). Remove these once a release does.
+      - dependency-name: "k8s.io/api"
+        versions: [">=0.38.0"]
+      - dependency-name: "k8s.io/apiextensions-apiserver"
+        versions: [">=0.38.0"]
+      - dependency-name: "k8s.io/apimachinery"
+        versions: [">=0.38.0"]
+      - dependency-name: "k8s.io/client-go"
+        versions: [">=0.38.0"]
     # Groups to reduce PR noise
     groups:
       go-dependencies:
