@@ -1,180 +1,115 @@
 # Auto-Merge Workflow for Dependabot PRs
-# Version: 2026-09-08 - Updated github-script to v9
+# Version: 2026-12-29 - Run on pull_request, classify with fetch-metadata
 #
-# Implements severity-based auto-merge policy for Dependabot PRs:
-# - Minor/patch updates for Go, GitHub Actions, Docker → auto-merge
-# - Major updates, security updates, unclassified → block (human review)
+# Policy:
+# - Minor/patch version updates for Go and Docker → merged once CI passes
+# - Major, security, GitHub Actions and unclassified updates → human review
 #
-# CI's govulncheck + gosec must pass before auto-merge proceeds.
-# This workflow runs on pull_request_target so it can write to the PR.
+# GitHub Actions updates change files in .github/workflows, which GITHUB_TOKEN
+# is not allowed to merge.
+#
+# Runs on pull_request: GitHub blocks pull_request_target on public repositories
+# by default. Dependabot's token is read-only there unless `permissions` raises
+# it, as the job below does.
 
 name: Dependabot Auto-Merge
 
 on:
-  pull_request_target:
+  pull_request:
     types:
       - opened
       - synchronize
-      - labeled
+      - reopened
+      - ready_for_review
 
-permissions:
-  contents: read
-  pull-requests: write
+permissions: {}
+
+concurrency:
+  group: auto-merge-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
 
 jobs:
   auto-merge:
-    if: github.actor == 'dependabot[bot]'
+    # Keyed on the PR author, not github.actor, which on ready_for_review is
+    # whoever promoted the draft. Dependabot PRs have exactly one commit; with
+    # more, somebody else has pushed to the branch and a human must review it.
+    if: >-
+      github.event.pull_request.user.login == 'dependabot[bot]' &&
+      github.event.pull_request.commits == 1 &&
+      !github.event.pull_request.draft
     runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      actions: read
+      checks: read
+      contents: write
+      pull-requests: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      PR_NUMBER: ${{ github.event.pull_request.number }}
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
     steps:
+      # Also verifies that the commit is Dependabot's and signed. If it is not,
+      # the outputs are empty and the update is left for review.
+      - name: Fetch Dependabot Metadata
+        id: metadata
+        uses: dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98 # v3.1.0
+
       - name: Determine Merge Strategy
-        id: merge-strategy
-        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
-        with:
-          script: |
-            const labels = context.payload.pull_request.labels.map(l => l.name);
-            const title = context.payload.pull_request.title;
-
-            // Define auto-mergeable patterns (minor/patch only, never security or major)
-            const autoMergeLabels = [
-              'dependencies/go/minor',
-              'dependencies/go/patch',
-              'dependencies/github-actions/minor',
-              'dependencies/github-actions/patch',
-              'dependencies/docker/minor',
-              'dependencies/docker/patch',
-            ];
-
-            const isAutoMergeable = autoMergeLabels.some(label => labels.includes(label));
-            const isSecurity = labels.includes('dependencies/security') || labels.includes('security');
-            const isMajor = labels.some(l => l.includes('/major')) || title.includes('!');
-
-            if (isSecurity) {
-              console.log('⛔ Security update — blocking, requires human review');
-              return 'block';
-            } else if (isMajor) {
-              console.log('⛔ Major version update — blocking, requires human review');
-              return 'block';
-            } else if (isAutoMergeable) {
-              console.log('✅ Minor/patch update — eligible for auto-merge');
-              return 'automerge';
-            } else {
-              console.log('⛔ Unclassified or no matching label — blocking, requires human review');
-              return 'block';
-            }
-
-      - name: Check CI Status
-        if: steps.merge-strategy.outputs.result == 'automerge'
-        id: ci-status
-        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
-        with:
-          script: |
-            const prNumber = context.payload.pull_request.number;
-            const owner = context.repo.owner;
-            const repo = context.repo.repo;
-
-            const { data: checks } = await github.rest.checks.listForRef({
-              owner,
-              repo,
-              ref: context.payload.pull_request.head.sha,
-              status: 'completed',
-            });
-
-            // Required CI check names from ci.yml
-            const requiredChecks = ['lint', 'check-diff', 'unit-tests', 'security-scan'];
-            const completedChecks = checks.check_runs || [];
-
-            let allPassed = true;
-            const results = [];
-
-            for (const check of requiredChecks) {
-              const found = completedChecks.find(c =>
-                c.name.toLowerCase().includes(check.toLowerCase())
-              );
-              if (found) {
-                results.push(`  ${found.name}: ${found.conclusion}`);
-                if (found.conclusion !== 'success') {
-                  allPassed = false;
-                }
-              } else {
-                results.push(`  ${check}: not found (may still be running)`);
-              }
-            }
-
-            console.log('CI Check Results:');
-            results.forEach(r => console.log(r));
-
-            // Allow some flexibility: if checks are still running, wait
-            if (!allPassed) {
-              const running = completedChecks.filter(c => c.status !== 'completed');
-              if (running.length > 0) {
-                console.log('Some checks still running, will re-run...');
-                return 'pending';
-              }
-              console.log('❌ Required checks failed — blocking auto-merge');
-              return 'failed';
-            }
-
-            console.log('✅ All required CI checks passed');
-            return 'passed';
-
-      - name: Wait for CI if Pending
-        if: steps.ci-status.outputs.result == 'pending'
+        id: strategy
+        env:
+          ECOSYSTEM: ${{ steps.metadata.outputs.package-ecosystem }}
+          UPDATE_TYPE: ${{ steps.metadata.outputs.update-type }}
+          DEPENDENCY_GROUP: ${{ steps.metadata.outputs.dependency-group }}
         run: |
-          echo "Waiting for CI checks to complete..."
-          sleep 60
+          merge=false
+          case "$UPDATE_TYPE" in
+            version-update:semver-minor | version-update:semver-patch)
+              case "$ECOSYSTEM" in
+                docker)
+                  merge=true
+                  ;;
+                go_modules)
+                  # The groups in dependabot.yml take every minor and patch
+                  # version update and no security updates, so a Go update
+                  # outside a group is a security update.
+                  if [ -n "$DEPENDENCY_GROUP" ]; then merge=true; fi
+                  ;;
+              esac
+              ;;
+          esac
+          echo "ecosystem='$ECOSYSTEM' update-type='$UPDATE_TYPE' group='$DEPENDENCY_GROUP' merge=$merge"
+          if [ "$merge" = false ]; then
+            echo "::notice::PR #$PR_NUMBER requires human review"
+          fi
+          echo "merge=$merge" >> "$GITHUB_OUTPUT"
 
-      - name: Retry CI Status Check
-        if: steps.ci-status.outputs.result == 'pending'
-        id: ci-status-retry
-        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
-        with:
-          script: |
-            const prNumber = context.payload.pull_request.number;
-            const owner = context.repo.owner;
-            const repo = context.repo.repo;
-
-            const { data: checks } = await github.rest.checks.listForRef({
-              owner,
-              repo,
-              ref: context.payload.pull_request.head.sha,
-              status: 'completed',
-            });
-
-            const requiredChecks = ['lint', 'check-diff', 'unit-tests', 'security-scan'];
-            const completedChecks = checks.check_runs || [];
-            let allPassed = true;
-
-            for (const check of requiredChecks) {
-              const found = completedChecks.find(c =>
-                c.name.toLowerCase().includes(check.toLowerCase())
-              );
-              if (found && found.conclusion !== 'success') {
-                allPassed = false;
-              }
-            }
-
-            if (allPassed) {
-              console.log('✅ All required CI checks passed');
-              return 'passed';
-            } else {
-              console.log('❌ Required checks not all passing');
-              return 'failed';
-            }
-
-      - name: Enable Auto-Merge
-        if: steps.ci-status-retry.outputs.result == 'passed' || steps.ci-status.outputs.result == 'passed'
+      - name: Wait for CI
+        if: steps.strategy.outputs.merge == 'true'
         run: |
-          echo "🔄 Enabling Dependabot auto-merge..."
-          gh pr merge ${{ github.event.pull_request.number }} \
-            --auto --squash \
-            --delete-branch \
-            --repo ${{ github.repository }}
-          echo "✅ Auto-merge enabled for PR #${{ github.event.pull_request.number }}"
+          # The repository has no required checks for `gh pr merge --auto` to
+          # wait on. The event that started this workflow also started CI.
+          id=$(gh run list --workflow ci.yml --event pull_request \
+            --commit "$HEAD_SHA" --limit 1 --json databaseId --jq '.[].databaseId')
+          if [ -z "$id" ]; then
+            echo "::error::No CI run for $HEAD_SHA, not merging"
+            exit 1
+          fi
+          gh run watch "$id" --interval 30 --exit-status
 
-      - name: Notify Blocked PR
-        if: steps.merge-strategy.outputs.result == 'block'
-        run: |
-          echo "⛔ PR #${{ github.event.pull_request.number }} requires human review"
-          echo "   Title: ${{ github.event.pull_request.title }}"
-          echo "   Labels: $(echo '${{ join(github.event.pull_request.labels.*.name, ', ') }}' | tr -d \"'\" | tr -d '\"')"
-          echo "   Author: ${{ github.event.pull_request.user.login }}"
+          # A run whose jobs were skipped also ends in success, so each of
+          # these must have run and passed.
+          passed=$(gh run view "$id" --json jobs \
+            --jq '.jobs[] | select(.conclusion == "success") | .name')
+          for job in lint check-diff unit-tests security-scan; do
+            if ! grep -qxF "$job" <<< "$passed"; then
+              echo "::error::CI job '$job' did not pass, not merging"
+              exit 1
+            fi
+          done
+          echo "CI passed"
+
+      - name: Merge
+        if: steps.strategy.outputs.merge == 'true'
+        run: gh pr merge "$PR_NUMBER" --squash --delete-branch --match-head-commit "$HEAD_SHA"
