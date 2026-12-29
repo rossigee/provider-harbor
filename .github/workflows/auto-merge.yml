@@ -1,9 +1,10 @@
 # Auto-Merge Workflow for Dependabot PRs
-# Version: 2026-12-29 - Run on pull_request, classify with fetch-metadata
+# Version: 2026-12-30 - Leave prereleases for review, wait longer for CI
 #
 # Policy:
 # - Minor/patch version updates for Go and Docker → merged once CI passes
-# - Major, security, GitHub Actions and unclassified updates → human review
+# - Major, prerelease, security, GitHub Actions and unclassified updates →
+#   human review
 #
 # GitHub Actions updates change files in .github/workflows, which GITHUB_TOKEN
 # is not allowed to merge.
@@ -38,7 +39,9 @@ jobs:
       github.event.pull_request.commits == 1 &&
       !github.event.pull_request.draft
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    # Includes the time CI spends queued, which can be over an hour when many
+    # repositories get updates at once. 360 is the most GitHub allows.
+    timeout-minutes: 360
     permissions:
       actions: read
       checks: read
@@ -62,6 +65,7 @@ jobs:
           ECOSYSTEM: ${{ steps.metadata.outputs.package-ecosystem }}
           UPDATE_TYPE: ${{ steps.metadata.outputs.update-type }}
           DEPENDENCY_GROUP: ${{ steps.metadata.outputs.dependency-group }}
+          DEPENDENCIES: ${{ steps.metadata.outputs.updated-dependencies-json }}
         run: |
           merge=false
           case "$UPDATE_TYPE" in
@@ -75,6 +79,16 @@ jobs:
                   # version update and no security updates, so a Go update
                   # outside a group is a security update.
                   if [ -n "$DEPENDENCY_GROUP" ]; then merge=true; fi
+
+                  # Dependabot offers a prerelease when the current version is
+                  # one, and calls it a minor or patch update. A Go version
+                  # with a hyphen is a prerelease or an untagged commit.
+                  unstable=$(jq -r '.[] | select(.newVersion | . == "" or contains("-"))
+                    | "\(.dependencyName) \(.newVersion)"' <<< "$DEPENDENCIES")
+                  if [ -n "$unstable" ]; then
+                    echo "Not a stable version: $unstable"
+                    merge=false
+                  fi
                   ;;
               esac
               ;;
