@@ -1,22 +1,14 @@
 # Standardized Dependabot Configuration for Crossplane Providers
-# Version: 2026-07-09
+# Version: 2026-12-29
 #
 # Apply this template to each provider's .github/dependabot.yml
 # Monitors: Go modules, GitHub Actions, Dockerfiles
 # Schedule: Weekly (Friday) - consistent across all providers
 #
-# Auto-merge is handled by the auto-merge.yml workflow
-# which respects severity labels applied by Dependabot.
+# Auto-merge is handled by the auto-merge.yml workflow. It relies on the groups
+# below taking version updates only: an ungrouped Go update gets human review.
 
 version: 2
-registries:
-  # ghcr.io for container image base updates
-  ghcr-io-rossigee:
-    type: docker
-    url: https://ghcr.io
-    username: x-access-token
-    password: ${{ secrets.GITHUB_TOKEN }}
-
 updates:
   # Go module dependencies
   - package-ecosystem: "gomod"
@@ -29,9 +21,17 @@ updates:
     commit-message:
       prefix: "deps"
       include: "scope"
-    labels:
-      - "dependencies"
-      - "go"
+    ignore:
+      # No controller-runtime release supports Kubernetes 0.38 (v0.25.3 does not
+      # compile against it). Remove these once a release does.
+      - dependency-name: "k8s.io/api"
+        versions: [">=0.38.0"]
+      - dependency-name: "k8s.io/apiextensions-apiserver"
+        versions: [">=0.38.0"]
+      - dependency-name: "k8s.io/apimachinery"
+        versions: [">=0.38.0"]
+      - dependency-name: "k8s.io/client-go"
+        versions: [">=0.38.0"]
     # Groups to reduce PR noise
     groups:
       go-dependencies:
@@ -52,9 +52,6 @@ updates:
     commit-message:
       prefix: "ci"
       include: "scope"
-    labels:
-      - "dependencies"
-      - "github-actions"
     groups:
       actions-dependencies:
         patterns:
@@ -63,9 +60,10 @@ updates:
           - "minor"
           - "patch"
 
-  # Dockerfiles in cluster/images/
+  # Dockerfiles in cluster/images/<image>/
   - package-ecosystem: "docker"
-    directory: "/"
+    directories:
+      - "/cluster/images/*"
     schedule:
       interval: "weekly"
       day: "friday"
@@ -74,26 +72,3 @@ updates:
     commit-message:
       prefix: "deps"
       include: "scope"
-    labels:
-      - "dependencies"
-      - "docker"
-    # Target all Dockerfile locations
-    registries:
-      - ghcr-io-rossigee
-
-  # Dockerfiles in root (some providers)
-  - package-ecosystem: "docker"
-    directory: "/cluster/images"
-    schedule:
-      interval: "weekly"
-      day: "friday"
-      time: "10:00"
-    open-pull-requests-limit: 5
-    commit-message:
-      prefix: "deps"
-      include: "scope"
-    labels:
-      - "dependencies"
-      - "docker"
-    registries:
-      - ghcr-io-rossigee
